@@ -48,6 +48,13 @@ def TritonARM64VectorLowering :
   let constructor = "triton::createTritonARM64VectorLoweringPass()";
 }
 
+def TritonARM64TailPeelReduction :
+    Pass<"triton-arm64-tail-peel-reduction", "mlir::ModuleOp"> {
+  let summary = "Peel masked tails from scalable sum reductions";
+  let options = [VectorExt];
+  let constructor = "triton::createTritonARM64TailPeelReductionPass()";
+}
+
 def TritonARM64RVO :
     Pass<"triton-arm64-rvo", "func::FuncOp"> {
   let summary = "Hoist output reinterpret_cast early to enable output copy elision in bufferization";
