@@ -84,6 +84,9 @@ static LogicalResult vectorizeLinalgOp(linalg::LinalgOp op, arm64VectorExtension
   auto innerLoopDim = op.getStaticLoopRanges()[numLoops - 1];
   DBG("innerLoopDim: " << innerLoopDim << '\n');
 
+  // Set by the tiling pass on a tile whose innermost loop has extent one. That
+  // loop is static, so useScalableVector is already false for such a tile.
+  bool innermostUnit = op->hasAttr(kUnitInnermostLoopAttr);
   bool useScalableVector = ShapedType::isDynamic(innerLoopDim) &&
       (vectorExt != NEON) &&
       (linalg::isElementwise(op) || isa<linalg::ReduceOp>(op) ||
@@ -149,6 +152,24 @@ static LogicalResult vectorizeLinalgOp(linalg::LinalgOp op, arm64VectorExtension
     // linalg.mmt4d is used in conjunction with linalg.pack which has padding
     // semantics, so we can assume the dims will match vec sizes.
     assumeDynamicDimsMatchVecSizes = true;
+  } else if (innermostUnit) {
+    // The tiling pass put the scalable tile on a loop which is contiguous in
+    // every operand (kUnitInnermostVectorDimAttr), e.g. the n0 loop of the B
+    // pack: vectorize that loop with a scalable vector. Without the attribute
+    // every loop of the tile has extent one and it is left to the scalar
+    // lowering. A fixed-size vector is not used here: in a streaming function
+    // it would lower to NEON, which is illegal there without FEAT_SME_FA64.
+    auto vecDimAttr = op->getAttrOfType<IntegerAttr>(kUnitInnermostVectorDimAttr);
+    if (!vecDimAttr || vectorExt == NEON) {
+      DBG("-> skipping vectorization: innermost loop has extent one.");
+      return failure();
+    }
+    unsigned vecDim = vecDimAttr.getInt();
+    if (vecDim >= numLoops)
+      return failure();
+    vecSizes[vecDim] = getScalableVectorSize(op);
+    scalableDims[vecDim] = true;
+    DBG("Unit innermost loop; vectorizing loop " << vecDim << '\n');
   } else {
     vecSizes[innermostDim] =
         useScalableVector ? getScalableVectorSize(op) : innerLoopDim;

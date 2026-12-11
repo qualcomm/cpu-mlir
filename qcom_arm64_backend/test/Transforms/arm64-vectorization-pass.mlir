@@ -239,3 +239,73 @@ func.func @test_transpose_tile_unmarked(%arg0: tensor<1x?xf32>, %arg1: tensor<?x
   %0 = linalg.transpose ins(%arg0 : tensor<1x?xf32>) outs(%arg1 : tensor<?x1xf32>) permutation = [1, 0]
   return %0 : tensor<?x1xf32>
 }
+
+// A tile marked by the tiling pass with a vector dim (innermost loop of extent
+// one, loop 1 contiguous in both operands, like the n0 loop of the B pack) gets
+// a scalable vector on that loop.
+// CHECK-SME-LABEL: func.func @test_unit_innermost_vector_dim
+// CHECK-SME-NOT:   linalg.generic
+// CHECK-SME:       vector.transfer_read {{.+}} : tensor<?x1x1xf32>, vector<1x[4]x1xf32>
+// CHECK-SME:       vector.transfer_write {{.+}} : vector<1x[4]x1xf32>, tensor<1x?x1xf32>
+#unit_id = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+#unit_tr = affine_map<(d0, d1, d2) -> (d1, d0, d2)>
+func.func @test_unit_innermost_vector_dim(%arg0: tensor<?x1x1xf32>,
+                                          %arg1: tensor<1x?x1xf32>) -> tensor<1x?x1xf32> {
+  %0 = linalg.generic {indexing_maps = [#unit_tr, #unit_id],
+                       iterator_types = ["parallel", "parallel", "parallel"]}
+    ins(%arg0 : tensor<?x1x1xf32>) outs(%arg1 : tensor<1x?x1xf32>)
+    attrs = {arm64.unit_innermost_loop, arm64.unit_innermost_vector_dim = 1 : index} {
+  ^bb0(%in: f32, %out: f32):
+    linalg.yield %in : f32
+  } -> tensor<1x?x1xf32>
+  return %0 : tensor<1x?x1xf32>
+}
+
+// Marked without a vector dim: no fixed-size vector (it would lower to NEON,
+// which is illegal in a streaming function), the op is left for scalar lowering.
+// CHECK-SME-LABEL: func.func @test_unit_innermost_no_vector_dim
+// CHECK-SME:       linalg.generic
+// CHECK-SME-NOT:   vector.transfer_read
+func.func @test_unit_innermost_no_vector_dim(%arg0: tensor<4x1x1xf32>,
+                                             %arg1: tensor<1x4x1xf32>) -> tensor<1x4x1xf32> {
+  %0 = linalg.generic {indexing_maps = [#unit_tr, #unit_id],
+                       iterator_types = ["parallel", "parallel", "parallel"]}
+    ins(%arg0 : tensor<4x1x1xf32>) outs(%arg1 : tensor<1x4x1xf32>)
+    attrs = {arm64.unit_innermost_loop} {
+  ^bb0(%in: f32, %out: f32):
+    linalg.yield %in : f32
+  } -> tensor<1x4x1xf32>
+  return %0 : tensor<1x4x1xf32>
+}
+
+// Every loop has extent one: nothing to vectorize, the op is left for scalar lowering.
+// CHECK-SME-LABEL: func.func @test_unit_innermost_all_ones
+// CHECK-SME:       linalg.generic
+// CHECK-SME-NOT:   vector.transfer_read
+func.func @test_unit_innermost_all_ones(%arg0: tensor<1x1x1xf32>,
+                                        %arg1: tensor<1x1x1xf32>) -> tensor<1x1x1xf32> {
+  %0 = linalg.generic {indexing_maps = [#unit_id, #unit_id],
+                       iterator_types = ["parallel", "parallel", "parallel"]}
+    ins(%arg0 : tensor<1x1x1xf32>) outs(%arg1 : tensor<1x1x1xf32>)
+    attrs = {arm64.unit_innermost_loop} {
+  ^bb0(%in: f32, %out: f32):
+    linalg.yield %in : f32
+  } -> tensor<1x1x1xf32>
+  return %0 : tensor<1x1x1xf32>
+}
+
+// A marked op with a single loop (extent one) must not crash and is left alone.
+// CHECK-SME-LABEL: func.func @test_unit_innermost_one_loop
+// CHECK-SME:       linalg.generic
+// CHECK-SME-NOT:   vector.transfer_read
+func.func @test_unit_innermost_one_loop(%arg0: tensor<1xf32>,
+                                        %arg1: tensor<1xf32>) -> tensor<1xf32> {
+  %0 = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>],
+                       iterator_types = ["parallel"]}
+    ins(%arg0 : tensor<1xf32>) outs(%arg1 : tensor<1xf32>)
+    attrs = {arm64.unit_innermost_loop} {
+  ^bb0(%in: f32, %out: f32):
+    linalg.yield %in : f32
+  } -> tensor<1xf32>
+  return %0 : tensor<1xf32>
+}

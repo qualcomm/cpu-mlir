@@ -20,6 +20,7 @@
 #include "mlir/Dialect/Linalg/Utils/Utils.h"
 #include "mlir/Dialect/SCF/Transforms/TileUsingInterface.h"
 #include "mlir/Dialect/MemRef/Utils/MemRefUtils.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Interfaces/TilingInterface.h"
 #include "mlir/Interfaces/ValueBoundsOpInterface.h"
 
@@ -234,6 +235,63 @@ static LogicalResult tileConv1D(linalg::Conv1DNcwFcwOp op) {
   return success();
 }
 
+// For an op whose innermost loop has extent one: the loop to vectorize instead,
+// if there is one that is contiguous in every operand, i.e. the innermost
+// operand dimension whose size is not one is that loop in each operand.
+//
+// The lowered pack of B (16x64 -> 2x16x32x1) is a transpose of Bx = 16x1x2x32
+// (B expanded) into PB = 2x16x32x1, permutation [2, 0, 3, 1]:
+//
+//   for d0 = 0 to 2         // n1
+//     for d1 = 0 to 16      // k
+//       for d2 = 0 to 32    // n0: Bx innermost dim, PB innermost non-unit dim
+//         for d3 = 0 to 1   // k0: innermost loop, extent one
+//           PB[d0][d1][d2][d3] = Bx[d1][d3][d0][d2]
+//
+// d2 is the result here: each B row piece is copied to a packed row piece, so
+// it is tiled by 4 x vscale and the others by one:
+//
+//   for d0, d1 (step 1), d2 = 0 to 32 step 4 * vscale
+//     PB[d0][d1][d2 : d2 + 4 * vscale][0] = Bx[d1][0][d0][d2 : d2 + 4 * vscale]
+//
+// The pack of A (32x16 -> 1x16x32x1, Ax = 1x32x16x1, permutation [0, 2, 1, 3])
+//
+//   for d0 = 0 to 1, d1 = 0 to 16, d2 = 0 to 32, d3 = 0 to 1
+//     PA[d0][d1][d2][d3] = Ax[d0][d2][d1][d3]
+//
+// reads A down a column: the innermost non-unit dim is d1 in Ax and d2 in PA,
+// so there is none and every loop gets a tile of one.
+static std::optional<unsigned> getUnitInnermostVectorDim(linalg::LinalgOp op) {
+  unsigned numLoops = op.getNumLoops();
+  if (op.getNumParallelLoops() != numLoops)
+    return std::nullopt;
+  // A tensor.extract in the body would become a scalable gather.
+  bool hasExtract = false;
+  op.getBlock()->walk([&](tensor::ExtractOp) { hasExtract = true; });
+  if (hasExtract)
+    return std::nullopt;
+
+  std::optional<unsigned> vecDim;
+  for (OpOperand &operand : op->getOpOperands()) {
+    auto type = dyn_cast<ShapedType>(operand.get().getType());
+    if (!type || type.getRank() == 0)
+      return std::nullopt;
+    AffineMap map = op.getMatchingIndexingMap(&operand);
+    int64_t pos = type.getRank() - 1;
+    while (pos >= 0 && type.getDimSize(pos) == 1)
+      --pos;
+    if (pos < 0)
+      return std::nullopt;
+    auto dim = dyn_cast<AffineDimExpr>(map.getResult(pos));
+    if (!dim || (vecDim && *vecDim != dim.getPosition()))
+      return std::nullopt;
+    vecDim = dim.getPosition();
+  }
+  if (!vecDim || *vecDim == numLoops - 1)
+    return std::nullopt;
+  return vecDim;
+}
+
 static LogicalResult tileLinalgOp(linalg::LinalgOp op, arm64VectorExtension vectorExt) {
   // Early exit. Besides tensor ops, copies between buffers are tiled: they are
   // the memref.copy ops rewritten by convertStridedCopiesToLinalg.
@@ -266,8 +324,21 @@ static LogicalResult tileLinalgOp(linalg::LinalgOp op, arm64VectorExtension vect
   // TODO: set tile size according to element type size
   tileSizes[numLoops - 1] = 8;
 
+  // A loop of extent one gets a tile of one, not a scalable tile: the tile
+  // would be min(1 - k0, 4*vscale) = 1, but the vectorizer can no longer prove
+  // that, and it would build a masked strided read with one live lane.
+  bool innermostUnit = vectorExt != NEON &&
+      op.getStaticLoopRanges()[numLoops - 1] == 1;
+  if (innermostUnit)
+    tileSizes[numLoops - 1] = 1;
+  // The scalable tile then goes on a loop which is contiguous in every operand,
+  // if there is one. Otherwise every loop has a tile of one.
+  std::optional<unsigned> unitVecDim;
+  if (innermostUnit)
+    unitVecDim = getUnitInnermostVectorDim(op);
+
   // For now only allow scalable vector on the last tile (inner most loop)
-  bool lastTileSizeScalable = vectorExt != NEON &&
+  bool lastTileSizeScalable = vectorExt != NEON && !innermostUnit &&
       (linalg::isElementwise(op) || isa<linalg::ReduceOp>(op) ||
       isa<linalg::MatvecOp>(op) || isa<linalg::MatmulOp>(op) ||
       isa<linalg::Mmt4DOp>(op) || isInnermostReduction(op));
@@ -297,6 +368,24 @@ static LogicalResult tileLinalgOp(linalg::LinalgOp op, arm64VectorExtension vect
       }
       return sizes;
     });
+  } else if (unitVecDim) {
+    unsigned vecDim = *unitVecDim;
+    tileOption.setTileSizeComputationFunction([&, vecDim](OpBuilder &b,
+                                                          Operation *op) {
+      SmallVector<Value> sizes;
+      auto Loc = op->getLoc();
+      for (unsigned i = 0; i < numLoops; ++i) {
+        if (i != vecDim) {
+          sizes.push_back(b.create<arith::ConstantIndexOp>(Loc, 1));
+          continue;
+        }
+        Value vscale = b.create<vector::VectorScaleOp>(Loc, b.getIndexType());
+        auto val = b.create<arith::ConstantIndexOp>(
+            Loc, getScalableVectorSize(op));
+        sizes.push_back(b.create<arith::MulIOp>(Loc, val, vscale).getResult());
+      }
+      return sizes;
+    });
   } else {
     // NOTE: NEON vector registers are 128-bit wide.
     // TODO: set tile size based on element size
@@ -309,6 +398,11 @@ static LogicalResult tileLinalgOp(linalg::LinalgOp op, arm64VectorExtension vect
   if (failed(tiledParallel)) {
     return failure();
   }
+  if (innermostUnit)
+    tiledParallel->op->setAttr(kUnitInnermostLoopAttr, rewriter.getUnitAttr());
+  if (unitVecDim)
+    tiledParallel->op->setAttr(kUnitInnermostVectorDimAttr,
+                               rewriter.getIndexAttr(*unitVecDim));
   rewriter.replaceOp(tilingTarget, tiledParallel->tensorResults);
 
   return success();
