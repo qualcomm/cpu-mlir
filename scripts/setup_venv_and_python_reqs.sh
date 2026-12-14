@@ -21,16 +21,16 @@ source .venv/bin/activate
 pip install --upgrade pip
 pip install -r $ROOT_DIR/triton/python/requirements.txt
 pip install pytest numpy
-# Install PyTorch ecosystem packages. The PyTorch CPU index does not host torchtune's
-# dependencies (datasets, tiktoken, blobfile, ...), so PyPI must stay available via
-# --extra-index-url. The exact "+cpu" local-version pins can only be satisfied by the
-# PyTorch index, which limits dependency-confusion risk.
+# Install PyTorch CPU packages from the PyTorch index only (avoids dependency confusion)
 pip install --pre \
-    --extra-index-url https://download.pytorch.org/whl/cpu \
+    --index-url https://download.pytorch.org/whl/cpu \
     torch==2.8.0+cpu \
     torchvision==0.23.0+cpu \
-    torchao==0.10.0+cpu \
-    torchtune==0.6.0+cpu
+    torchao==0.10.0+cpu
+
+# torchtune and its dependencies (datasets, tiktoken, ...) are not on the PyTorch
+# index, so install them from PyPI; the torch packages above already satisfy its pins
+pip install torchtune==0.6.0
 
 # Install torch-mlir from GitHub releases (find-links, not an index)
 pip install --pre \
