@@ -8,6 +8,9 @@
 # ===------------------------------------------------------------------------===
 
 #!/bin/bash -x
+# Fail fast: a failed pip install (e.g. torch) must fail the CI step instead of
+# being masked by the exit status of the last command.
+set -euo pipefail
 
 SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 ROOT_DIR="$SCRIPT_DIR/.."
@@ -18,9 +21,12 @@ source .venv/bin/activate
 pip install --upgrade pip
 pip install -r $ROOT_DIR/triton/python/requirements.txt
 pip install pytest numpy
-# Install PyTorch ecosystem packages from the PyTorch index only (avoids dependency confusion)
+# Install PyTorch ecosystem packages. The PyTorch CPU index does not host torchtune's
+# dependencies (datasets, tiktoken, blobfile, ...), so PyPI must stay available via
+# --extra-index-url. The exact "+cpu" local-version pins can only be satisfied by the
+# PyTorch index, which limits dependency-confusion risk.
 pip install --pre \
-    --index-url https://download.pytorch.org/whl/cpu \
+    --extra-index-url https://download.pytorch.org/whl/cpu \
     torch==2.8.0+cpu \
     torchvision==0.23.0+cpu \
     torchao==0.10.0+cpu \
