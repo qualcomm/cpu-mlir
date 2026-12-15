@@ -7,7 +7,7 @@
 #
 # ===------------------------------------------------------------------------===
 
-import os, re, tempfile, subprocess, sys
+import os, re, tempfile, subprocess, sys, hashlib
 import torch
 from collections import namedtuple
 
@@ -286,13 +286,59 @@ def parse_triton_llvm_kernel_signature(llir, num_input_tensors, num_inputs, lowe
     assert ptr_cnt == num_input_tensors, "parse_triton_llvm_kernel_signature: Wrong number or combination of inputs! Ensure correct number of inputs are passed and input tensors are unranked."
     return (return_type, kernel_name, is_func_ciface)
 
+def get_c_to_mlir_type(ctype):
+    mapping = {
+        "double":       "f64",
+        "float":        "f32",
+        _FLOAT16_CTYPE: "f16",
+        "int64_t":      "i64",
+        "int32_t":      "i32",
+        "int":          "i32",
+        "int16_t":      "i16",
+        "short":        "i16",
+        "int8_t":       "i8",
+        "uint8_t":      "u8",
+        "unsigned":     "u8",
+        "bool":         "b8",
+    }
+
+    return mapping.get(
+        ctype, "unknown_type"
+    )
+
+def get_kernel_hash(kernel_name, input_profs):
+    """
+    Generate a hash based on kernel name and input profiles.
+    """
+    suffix=""
+    for inp in input_profs:
+        if inp.input_type == 'tensor':
+            suffix += "_" + inp.shape[0] + "x"
+            suffix += get_c_to_mlir_type(inp.dtype)
+        else:
+            suffix += "_" + get_c_to_mlir_type(inp.dtype)
+
+    kernel_signature = re.sub(
+        r"\{\s*(\d+(?:\s*,\s*\d+)*)\s*\}",
+        lambda m: re.sub(r"\s*,\s*", "x", m.group(1)),
+        suffix,
+    )
+
+    key = kernel_name + kernel_signature
+    kernel_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return key, kernel_hash
+
 def get_exec_mode():
     """
     Determines the expected execution target (device or simulator)
     which is required for generating the cpp wrapper and
-    configuring the HexagonExecutor.
+    configuring the ARM64Executor.
     Defaults to runnig the kernel on the device.
     """
+    # Only build executable and dump input tensors
+    if get_env_var("BUILD_ONLY", default = '0') != '0':
+        return "build-only"
+    # Build and run
     RUN_ON_SIM = get_env_var("RUN_ON_SIM", default = '0')
     if RUN_ON_SIM == '0':
         return "device"
@@ -307,7 +353,8 @@ def get_benchmark_mode(exec_mode):
     """
     Determines use of benchmarking mode
     """
-    if exec_mode != "device":
+    # Allow bencharking in 'device' and 'build-only' modes
+    if exec_mode == "simulator":
         return (False, 1)
 
     TRITON_ARM64_BENCHMARK = get_env_var("TRITON_ARM64_BENCHMARK", default = '0')

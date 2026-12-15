@@ -10,7 +10,7 @@
 import hashlib
 import sysconfig
 
-import os, shutil, subprocess, tempfile, struct, sys
+import os, shutil, subprocess, tempfile, struct, sys, re
 import importlib.util
 import torch
 import numpy as np
@@ -76,9 +76,15 @@ def _get_device_dir(file_name) -> str:
     return DEVICE_PATH
 
 def _get_staging_dir(exec_name) -> str:
-    staging_dir_top = utils.get_env_var("TRITON_ARM64_STAGING_DIR")
-    STAGING_DIR=os.path.join(staging_dir_top, exec_name)
+    staging_top = utils.get_env_var("TRITON_ARM64_STAGING_DIR")
+    STAGING_DIR=os.path.join(staging_top, exec_name)
     return STAGING_DIR
+
+def _copy_exec_and_input(exec_path, input_paths, dst_dir):
+    os.makedirs(dst_dir, exist_ok=True)
+    shutil.copy(exec_path, dst_dir)
+    for input_tensor in input_paths:
+        shutil.copy(input_tensor, dst_dir)
 
 def _run_command(command, env):
     if (utils.get_verbose_level() > 1):
@@ -152,9 +158,7 @@ class ARM64Executor(object):
         _run_command(compile_command, compile_env)
         return exec_path
     
-    def run_standalone(self, file_name, exec_path, input_tensor_paths, output_tensor_paths, exec_dir, benchmark_mode, profile_mode):
-
-        if self.verbose_level: print("==> File Name:", file_name)
+    def run_standalone(self, exec_path, kernel_sig, input_tensor_paths, output_tensor_paths, exec_dir, benchmark_mode, profile_mode):
         #run on qemu or device
         run_env=os.environ.copy()
         if self.exec_mode == "simulator":
@@ -164,22 +168,19 @@ class ARM64Executor(object):
                 print("==> Exec_mode: qemu, QEMU PATH:", qemu_path)
             _run_command(run_command, run_env)
         else:
-            exec_name = os.path.basename(exec_path)
             ADB = utils.get_env_var("ADB_PATH")
             HOST = utils.get_env_var("DEV_HOST")
             DEVICE_ID = utils.get_env_var("DEV_ID")
-            DEVICE_PATH =_get_device_dir(file_name)
-            print("==> DEVICE_PATH:", DEVICE_PATH)
-            STAGING_DIR = _get_staging_dir(exec_name.split('.')[0])
+            exec_name = os.path.basename(exec_path)
+            kernel_name = re.sub(r"_[0-9a-f]+.exe", "", exec_name)
+            DEVICE_PATH =_get_device_dir(kernel_name)
+            STAGING_DIR = _get_staging_dir(kernel_name)
 
             if self.verbose_level:
                 print("==> Exec_mode: device, HOST:", HOST, "DEVICE:", DEVICE_ID, "PATH:", DEVICE_PATH)
                 print("==> Copying executable and input tensors files to staging area:", STAGING_DIR)
 
-            os.makedirs(STAGING_DIR, exist_ok=True)
-            shutil.copy(exec_path, STAGING_DIR)
-            for input_tensor in input_tensor_paths:
-                shutil.copy(input_tensor, STAGING_DIR)
+            _copy_exec_and_input(exec_path, input_tensor_paths, STAGING_DIR)
 
             SSH_ADB_COMMAND = f"ssh {HOST} {ADB} -s {DEVICE_ID}"
             commands = [
@@ -211,7 +212,7 @@ class ARM64Executor(object):
 
             if benchmark_mode[0]:
                 commands.append(
-                    f"{SSH_ADB_COMMAND} pull {DEVICE_PATH}/benchmark.log {STAGING_DIR}"
+                    f"{SSH_ADB_COMMAND} pull {DEVICE_PATH}/{kernel_sig}_benchmark.log {STAGING_DIR}"
                 )
 
             # pull profiling report off android device
@@ -232,7 +233,7 @@ class ARM64Executor(object):
                 shutil.copy(os.path.join(STAGING_DIR, output_filename), exec_dir)
 
             if benchmark_mode[0]:
-                shutil.copy(os.path.join(STAGING_DIR, "benchmark.log"), exec_dir)
+                shutil.copy(os.path.join(STAGING_DIR, f"{kernel_sig}_benchmark.log"), exec_dir)
 
             # copy report to exec dir and generate final .csv output
             if profile_mode:
@@ -291,21 +292,27 @@ class ARM64Launcher(object):
         inputs_with_constants = list(args[num_fixed_args:])
         inputs = [ inp for idx,inp in enumerate(inputs_with_constants) if not self.input_type_list[idx] == "constexpr"]
         launch_grid = (args[0], args[1], args[2])
-        file_name = self.kernel_name
+        kernel_name = self.kernel_name
         exec_mode = utils.get_exec_mode()
         host_dir = utils.get_work_dir()
-        device_dir = _get_device_dir(file_name)
+        device_dir = _get_device_dir(kernel_name)
         benchmark_mode = utils.get_benchmark_mode(exec_mode)
         profile_mode = utils.get_profile_mode(exec_mode)
 
+        input_top = "." # use relative path in build-only mode.
+        if exec_mode == "device":
+            input_top = device_dir
+        elif exec_mode == "simulator":
+            input_top = host_dir
         arm64generator = WrapperGenerator(
-            inputs, [], kernel_llir, file_name, launch_grid, exec_mode, benchmark_mode,
-            profile_mode, device_dir if exec_mode == "device" else host_dir, True
+            inputs, [], kernel_llir, kernel_name, launch_grid, exec_mode, benchmark_mode,
+            profile_mode, input_top, True
             )
+
+        file_name = arm64generator.get_file_name()
+        kernel_sig = arm64generator.get_kernel_sig()
         # Generate launcher c++ src
         launcher_src = arm64generator.generate_standalone_launcher()
-
-        # print("------", launcher_src, "\n--------")
 
         # Dump tensor inputs to file
         input_tensor_paths = arm64generator.dump_tensor_inputs(host_dir)
@@ -313,18 +320,26 @@ class ARM64Launcher(object):
         arm64executor = ARM64Executor(exec_mode)
         # Compile launcher c++ and kernel asm
         arm64exec = arm64executor.build_standalone_exec(file_name, kernel_llir, launcher_src)
+        if exec_mode == "build-only":
+            # Copy executable and input tensor files, before return early.
+            package_dir = _get_staging_dir(kernel_name)
+            _copy_exec_and_input(arm64exec, input_tensor_paths, package_dir)
+            if self.verbose_level:
+                print(f"==> Copied executable and input tensor files to", package_dir)
+            return
+
         if self.verbose_level:
             print(f"==> Running {arm64exec}")
 
         output_paths = []
         for i in range(len(input_tensor_paths)):
             output_path = os.path.join(
-                _get_staging_dir(os.path.basename(arm64exec).split('.')[0]), f"{file_name}_o{i}.raw"
+                _get_staging_dir(kernel_name), f"{file_name}_o{i}.raw"
             )
             output_paths.append(output_path)
 
         # Run compiled kernel in standalone mode
-        arm64executor.run_standalone(file_name, arm64exec, input_tensor_paths, output_paths, host_dir, benchmark_mode, profile_mode)
+        arm64executor.run_standalone(arm64exec, kernel_sig, input_tensor_paths, output_paths, host_dir, benchmark_mode, profile_mode)
         if self.verbose_level:
             print(f"==> Ran successfully, collecting results")
         # Collect results and overwrite input tensors
@@ -339,9 +354,9 @@ class ARM64Launcher(object):
             print(f"==> Results copied")
 
         if benchmark_mode[0]:
-            with open(f"{host_dir}/benchmark.log", 'r') as file:
+            with open(f"{host_dir}/{kernel_sig}_benchmark.log", 'r') as file:
                 benchmark_data = file.read()
-            print(benchmark_data)
+            print(f"\n{kernel_sig}", benchmark_data)
 
 class ARM64TorchLauncher(object):
     def __init__(self, func_name, input_profs, return_types):
@@ -365,7 +380,6 @@ class ARM64TorchLauncher(object):
             inputs, self.return_types, llir, file_name, launch_grid, exec_mode, benchmark_mode,
             profile_mode, device_dir if exec_mode == "device" else host_dir, True
             )
-
         # Generate launcher c++ src
         launcher_src = arm64generator.generate_standalone_launcher()
 
