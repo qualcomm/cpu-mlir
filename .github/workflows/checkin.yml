@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [ "main" ]
 
+  workflow_dispatch:
+    inputs:
+      pr_branch:
+        required: true
+        type: string
+
   workflow_call:
     inputs:
       repo_name:
@@ -213,3 +219,4 @@ jobs:
         run: |
           set -x
           rm -rf /tmp/triton-staging
+          rm -rf /tmp/triton-*
