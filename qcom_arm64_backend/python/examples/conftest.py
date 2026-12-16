@@ -103,13 +103,13 @@ def pytest_collection_modifyitems(config, items):
     xfail_marker = pytest.mark.xfail(reason="Build-only mode")
     build_only_mode = os.getenv("BUILD_ONLY") != '0'
     for item in items:
-        if (build_only_mode):
-            item.add_marker(xfail_marker)
-            continue
         test_path = str(item.fspath)
         test_file = os.path.basename(test_path)
         if (test_file) not in supported:
             item.add_marker(skip_marker)
+            continue
+        if (build_only_mode):
+            item.add_marker(xfail_marker)
             continue
 
 def pytest_collection_finish(session: pytest.Session):
