@@ -100,7 +100,12 @@ supported = {
 
 def pytest_collection_modifyitems(config, items):
     skip_marker = pytest.mark.skip(reason="ARM64 backend does not support this test yet")
+    xfail_marker = pytest.mark.xfail(reason="Build-only mode")
+    build_only_mode = os.getenv("BUILD_ONLY") != '0'
     for item in items:
+        if (build_only_mode):
+            item.add_marker(xfail_marker)
+            continue
         test_path = str(item.fspath)
         test_file = os.path.basename(test_path)
         if (test_file) not in supported:

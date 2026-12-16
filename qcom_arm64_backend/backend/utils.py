@@ -313,7 +313,8 @@ def get_kernel_hash(kernel_name, input_profs):
     suffix=""
     for inp in input_profs:
         if inp.input_type == 'tensor':
-            suffix += "_" + inp.shape[0] + "x"
+            # Simply put "1xDataType" for rank-0 tensors
+            suffix += "_" + inp.shape[0] + "x" if inp.rank != 0 else "_1x"
             suffix += get_c_to_mlir_type(inp.dtype)
         else:
             suffix += "_" + get_c_to_mlir_type(inp.dtype)
