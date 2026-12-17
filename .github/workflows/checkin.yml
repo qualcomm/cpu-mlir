@@ -35,6 +35,16 @@ jobs:
 
     steps:
 
+      - name: Cleanup staging dir from prior runs
+        if: true
+        shell: bash
+        run: |
+          set -ex
+          rm -rf /local/mnt/workspace/triton-staging
+          rm -rf /local/mnt/workspace/pip-tmp
+          mkdir -p /local/mnt/workspace/pip-tmp
+          find /tmp -maxdepth 1 -user "$USER" \( -name 'tmp*' -o -name 'pip-*' \) -exec rm -rf {} + 2>/dev/null || true
+
       - name: Hard clean workspace
         if: true
         shell: bash
@@ -73,6 +83,8 @@ jobs:
       - name: Create venv and install requirements
         if: true
         working-directory: ${{ github.workspace }}/cpu-mlir
+        env:
+          TMPDIR: /local/mnt/workspace/pip-tmp
         run: |
           set -ex
           rm -rf .venv
@@ -196,12 +208,12 @@ jobs:
           QEMU_PATH: ${{ env.QEMU_PATH }}
           QEMU_CPU: "max,sme_fa64=off"
           RUN_ON_SIM: 1
-          TRITON_ARM64_STAGING_DIR: /tmp/triton-staging
+          TRITON_ARM64_STAGING_DIR: /local/mnt/workspace/triton-staging
           ARM64_TOOLCHAIN_DIR: /local/mnt/workspace/gcc_toolchain/gcc_host/arm-gnu-toolchain-15.3.rel1-x86_64-aarch64-none-linux-gnu
           TARGET_COMPILER: ${{ env.TARGET_LLVM }}
         run: |
           set -eox pipefail
-          mkdir -p /tmp/triton-staging
+          mkdir -p /local/mnt/workspace/triton-staging
           source ${{ github.workspace }}/cpu-mlir/.venv/bin/activate
           source ${{ github.workspace }}/cpu-mlir/scripts/setup_env.sh $TARGET_COMPILER
 
@@ -218,5 +230,6 @@ jobs:
         if: always()
         run: |
           set -x
-          rm -rf /tmp/triton-staging
-          rm -rf /tmp/triton-*
+          rm -rf /local/mnt/workspace/triton-staging
+          rm -rf /local/mnt/workspace/pip-tmp
+          find /tmp -maxdepth 1 -user "$USER" \( -name 'tmp*' -o -name 'pip-*' \) -exec rm -rf {} + 2>/dev/null || true
