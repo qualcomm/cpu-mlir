@@ -56,13 +56,14 @@ def _gelu_tanh(x):
     return 0.5 * x * (1.0 + (2.0 * tl.sigmoid(2.0 * inner) - 1.0))
 
 
-def _make_kernel(body):
+def _make_kernel(body, name):
     @triton.jit
     def kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
         offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
         mask = offs < n
         x = tl.load(x_ptr + offs, mask=mask)
         tl.store(out_ptr + offs, body(x), mask=mask)
+    kernel.__name__ = name
     return kernel
 
 
@@ -76,7 +77,7 @@ ACTIVATIONS = {
     "gelu_erf": (_gelu_erf, F.gelu, 1e-5),
     "gelu_tanh": (_gelu_tanh, lambda x: F.gelu(x, approximate="tanh"), 1e-5),
 }
-KERNELS = {name: _make_kernel(body) for name, (body, _, _) in ACTIVATIONS.items()}
+KERNELS = {name: _make_kernel(body, name) for name, (body, _, _) in ACTIVATIONS.items()}
 
 
 def run_activation(name, x):

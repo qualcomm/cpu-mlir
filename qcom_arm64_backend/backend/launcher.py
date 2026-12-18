@@ -15,7 +15,7 @@ import torch
 import numpy as np
 from collections import namedtuple
 
-from triton.backends.qcom_arm64_backend.utils import get_env_var, get_exec_mode, get_kernel_name, get_verbose_level, get_work_dir, is_function_streaming, parse_triton_llvm_kernel_signature, profile_inputs, to_torch_type, split_path
+from triton.backends.qcom_arm64_backend.utils import get_env_var, get_exec_mode, get_kernel_name, get_verbose_level, get_work_dir, is_function_streaming, parse_triton_llvm_kernel_signature, profile_inputs, get_kernel_hash, to_torch_type, split_path
 
 class WrapperStrings:
    def __init__(self):
@@ -103,7 +103,7 @@ return 0;
     }}
     auto end = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double, std::milli> duration = end - start;
-    FILE *bfile = fopen("{exec_dir}/benchmark.log", "w"); // add error check here!
+    FILE *bfile = fopen("{exec_dir}/{kernel}_benchmark.log", "w"); // add error check here!
     fprintf(bfile, "Elapsed time: %.3f ms", duration.count());
     fclose(bfile);
 """
@@ -145,8 +145,13 @@ class WrapperGenerator:
         self.input_profs, self.num_input_tensors = profile_inputs(self.inputs, self.lowered_by_JIT)
         self.return_type, self.func_name, self.is_func_ciface = parse_triton_llvm_kernel_signature(kernel_llir, self.num_input_tensors, len(self.inputs), self.lowered_by_JIT)
         self.is_streaming = is_function_streaming(kernel_llir, self.func_name)
+        self.kernel_sig, self.kernel_hash = get_kernel_hash(filename, self.input_profs)
+        self.name = filename + "_" + self.kernel_hash[:16]
 
-
+    def get_file_name(self):
+        return self.name
+    def get_kernel_sig(self):
+        return self.kernel_sig
 
     def generate_input_declarations(self):
         """
@@ -230,7 +235,7 @@ class WrapperGenerator:
         benchmark_post = ""
         if(self.benchmark_mode[0]):
             benchmark_pre = self.common_strings.benchmarking_pre_string.format(iterations=self.benchmark_mode[1])
-            benchmark_post = self.common_strings.benchmarking_post_string.format(exec_dir=self.exec_dir)
+            benchmark_post = self.common_strings.benchmarking_post_string.format(kernel=self.kernel_sig, exec_dir=self.exec_dir)
 
         return self.common_strings.extern_llvm_func_call.format(
             func_name=self.func_name,
