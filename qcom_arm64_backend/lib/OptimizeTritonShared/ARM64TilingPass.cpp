@@ -85,10 +85,12 @@ static LogicalResult tileMmt4DOp(linalg::Mmt4DOp op, arm64VectorExtension vector
     return failure();
   rewriter.replaceOp(op, tiledParallel->replacements);
 
-  if (vectorExt != SME)
+  if (vectorExt == NEON)
     return success();
 
-  // Step 2: tile [0, 0, 1, 0, 0, 0] — K-outer reduction dim for SME.
+  // Step 2: tile [0, 0, 1, 0, 0, 0] — K-outer reduction dim. The vectorizer
+  // then sees one k step, a 1x1x1xM0xN0x1 mmt4d, and gives it an outer
+  // product (FMOPA for SME, one FMLA per row for SVE).
   scf::SCFTilingOptions reductionOpts;
   reductionOpts.setTileSizes({zero, zero, one, zero, zero, zero});
 

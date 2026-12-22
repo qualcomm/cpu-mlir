@@ -8,6 +8,7 @@
 // This file implements lowering ops in 'vector' dialect of inner loop so that
 // vector to llvm pass can convert to vectorized llvm-ir.
 //===----------------------------------------------------------------------===//
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Bufferization/Transforms/OneShotAnalysis.h"
 #include "mlir/Dialect/Bufferization/Transforms/OneShotModuleBufferize.h"
@@ -43,6 +44,40 @@ using namespace triton;
 
 namespace {
 
+// Like upstream vector::populateFoldArithExtensionPatterns (arith.extf only),
+// restricted to contractions that are not masked and have a non-unit parallel
+// dim, i.e. the outer-product shaped ones from a vectorized matmul. A dot
+// product (masked, or with only unit parallel dims; both occur for fp16 in
+// GPT-2) with f16 operands into an f32 accumulator has no lowering and would be
+// left in the LLVM IR.
+struct FoldExtFIntoOuterProductContraction
+    : public OpRewritePattern<vector::ContractionOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(vector::ContractionOp op,
+                                PatternRewriter &rewriter) const override {
+    // The result must have a parallel dim that is not a unit dim: unit dims
+    // are dropped later, which would turn the contraction into a plain
+    // reduction with f16 operands, again with no lowering.
+    auto resultType = dyn_cast<VectorType>(op.getResultType());
+    if (op.isMasked() || !resultType ||
+        llvm::none_of(llvm::zip(resultType.getShape(),
+                                resultType.getScalableDims()),
+                      [](auto dim) {
+                        return std::get<0>(dim) > 1 || std::get<1>(dim);
+                      }))
+      return failure();
+    auto lhs = op.getLhs().getDefiningOp<arith::ExtFOp>();
+    auto rhs = op.getRhs().getDefiningOp<arith::ExtFOp>();
+    if (!lhs || !rhs)
+      return failure();
+    rewriter.replaceOpWithNewOp<vector::ContractionOp>(
+        op, lhs.getIn(), rhs.getIn(), op.getAcc(), op.getIndexingMapsAttr(),
+        op.getIteratorTypesAttr(), op.getKind());
+    return success();
+  }
+};
+
 static LogicalResult doVectorLowering(ModuleOp moduleOp, arm64VectorExtension vecExt) {
   MLIRContext *ctx = moduleOp.getContext();
   IRRewriter rewriter(ctx);
@@ -68,6 +103,17 @@ static LogicalResult doVectorLowering(ModuleOp moduleOp, arm64VectorExtension ve
   {
     RewritePatternSet patterns(ctx);
     vector::populateVectorReductionToContractPatterns(patterns);
+    // A mixed-precision mmt4d (f16 inputs, f32 accumulator) is vectorized as
+    // read -> arith.extf -> mulf -> multi_reduction. The extf keeps the
+    // reduction-to-contract patterns from folding the broadcasts of the
+    // transfer reads, which then leaves broadcasts and transposes with a
+    // scalable dim that is not innermost and cannot be lowered. Fold the extf
+    // into the contraction instead; the outer-product lowering widens each
+    // f16 slice itself. Not for SME: its widening outer-product fusion matches
+    // the extf ops. Only for unmasked contractions with a parallel dim (see
+    // the pattern).
+    if (vecExt == SVE)
+      patterns.add<FoldExtFIntoOuterProductContraction>(ctx);
     vector::populateVectorTransferPermutationMapLoweringPatterns(patterns);
     transform::ApplyCanonicalizationPatternsOp canonicalizationPatterns;
     canonicalizationPatterns.populatePatterns(patterns);

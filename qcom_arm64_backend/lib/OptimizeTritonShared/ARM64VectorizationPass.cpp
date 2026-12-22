@@ -146,8 +146,12 @@ static LogicalResult vectorizeLinalgOp(linalg::LinalgOp op, arm64VectorExtension
   } else if (isa<linalg::MatmulOp>(op) && vectorExt == SME) {
     scalableDims = {true, true, false};
     vecSizes = {8, 8, 2};
-  } else if (isa<linalg::Mmt4DOp>(op) && vectorExt == SME) {
-    scalableDims = {false, false, false, true, true, false};
+  } else if (isa<linalg::Mmt4DOp>(op) && vectorExt != NEON) {
+    // The tiling pass tiles the mmt4d to {1, 1, 1, M0, N0, 1} with M0 = [8]
+    // for SME (rows of a ZA tile) and M0 = 8 for SVE (8 accumulator rows of
+    // [8] lanes each, i.e. 16 Z registers at 128 bits), N0 = [8] for both.
+    // Without an SVE case here the default left the SVE mmt4d unvectorized.
+    scalableDims = {false, false, false, vectorExt == SME, true, false};
     vecSizes = {1, 1, 1, 8, 8, 1};
     // linalg.mmt4d is used in conjunction with linalg.pack which has padding
     // semantics, so we can assume the dims will match vec sizes.

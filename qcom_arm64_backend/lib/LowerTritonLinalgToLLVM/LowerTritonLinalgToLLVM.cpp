@@ -87,6 +87,15 @@ void addTritonLinalgToLLVMPasses(
 
   pm.addPass(createConvertLinalgToLoopsPass());
   pm.addPass(createLowerAffinePass());
+  // Unroll n-D transfers into 1-D ones first (as the SME path does). The
+  // default lowering goes through a temporary buffer whose memref.alloca is
+  // placed at the start of the nearest allocation scope, which is the body of
+  // the enclosing scf.for: it becomes a dynamic alloca that is never freed, so
+  // the stack grows on every iteration (e.g. the 8 x [8] accumulator of the
+  // SVE mmt4d ran off the stack for Linear 1x768x50257). The second run lowers
+  // what full unrolling cannot (e.g. a scalable leading dim).
+  pm.addNestedPass<func::FuncOp>(
+      createConvertVectorToSCFPass(VectorTransferToSCFOptions().enableFullUnroll()));
   pm.addNestedPass<func::FuncOp>(createConvertVectorToSCFPass());
   const char *envProfVal = std::getenv("TRITON_ARM64_PROFILE");
   if (envProfVal && std::string(envProfVal) == "1")
