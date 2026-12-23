@@ -63,3 +63,24 @@ func.func @no_hoist_other_use(%a: tensor<32x16xf32>, %b: tensor<16x64xf32>, %ini
   }
   return %r#0, %r#1 : tensor<32x64xf32>, tensor<32x64xf32>
 }
+
+// -----
+
+// Two batch dims (attention, 1 x 12 heads): linalg.batch_matmul has one, so
+// this stays a generic.
+
+#mapA = affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2, d4)>
+#mapB = affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d4, d3)>
+#mapC = affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2, d3)>
+// CHECK-LABEL: func.func @two_batch_dims
+// CHECK-NOT:     linalg.batch_matmul
+// CHECK:         linalg.generic
+func.func @two_batch_dims(%a: tensor<1x12x7x64xf32>, %b: tensor<1x12x64x7xf32>, %c: tensor<1x12x7x7xf32>) -> tensor<1x12x7x7xf32> {
+  %0 = linalg.generic {indexing_maps = [#mapA, #mapB, #mapC], iterator_types = ["parallel", "parallel", "parallel", "parallel", "reduction"]} ins(%a, %b : tensor<1x12x7x64xf32>, tensor<1x12x64x7xf32>) outs(%c : tensor<1x12x7x7xf32>) {
+  ^bb0(%in: f32, %in_0: f32, %out: f32):
+    %1 = arith.mulf %in, %in_0 : f32
+    %2 = arith.addf %out, %1 : f32
+    linalg.yield %2 : f32
+  } -> tensor<1x12x7x7xf32>
+  return %0 : tensor<1x12x7x7xf32>
+}

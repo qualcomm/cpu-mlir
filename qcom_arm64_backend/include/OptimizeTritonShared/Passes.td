@@ -60,6 +60,19 @@ def TritonARM64PuntBuffer :
   let constructor = "triton::createTritonARM64PuntBufferPass()";
 }
 
+def TritonARM64ElementwiseFusion :
+    Pass<"triton-arm64-elementwise-fusion", "mlir::ModuleOp"> {
+  let summary = "Elementwise fusion that does not recompute producers";
+  let description = [{
+    Upstream linalg-fuse-elementwise-ops, except that a producer that computes
+    something is not fused into a consumer that reads it through a map that is
+    not a permutation, since it would be recomputed for every dropped loop.
+  }];
+  let constructor = "triton::createTritonARM64ElementwiseFusionPass()";
+  let dependentDialects = ["mlir::affine::AffineDialect", "mlir::linalg::LinalgDialect",
+                           "mlir::tensor::TensorDialect"];
+}
+
 def TritonARM64BubbleUpExtractSlice :
     Pass<"triton-arm64-bubble-up-extract-slice", "func::FuncOp"> {
   let summary = "Sink tensor.extract_slice through linalg.generic to reduce computation size";

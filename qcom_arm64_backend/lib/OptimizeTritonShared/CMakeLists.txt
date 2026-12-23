@@ -5,6 +5,7 @@ add_mlir_conversion_library(OptimizeTritonShared
         ARM64VectorizationPass.cpp
         ARM64VectorLoweringPass.cpp
         BubbleUpExtractSlicePass.cpp
+        ElementwiseFusionPass.cpp
         OptimizeTritonShared.cpp
         PuntBufferPass.cpp
         RVOPass.cpp

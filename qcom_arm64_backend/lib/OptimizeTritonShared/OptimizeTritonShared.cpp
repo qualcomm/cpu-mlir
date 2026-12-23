@@ -57,8 +57,19 @@ struct CoalesceNonReductionLoopsPass
                            ? WalkResult::interrupt()
                            : WalkResult::advance();
               }).wasInterrupted();
-      if (!hasReduction)
-        (void)coalescePerfectlyNestedSCFForLoops(loop);
+      if (hasReduction)
+        return;
+      // The coalesced loop recovers each index with a div/rem by the inner
+      // trip counts. If one is only known at runtime (e.g. a scalable inner
+      // loop), that is a udiv in every iteration, far more than the loop it
+      // saves, so keep such nests.
+      SmallVector<scf::ForOp> nest;
+      getPerfectlyNestedLoops(nest, loop);
+      if (llvm::any_of(llvm::drop_begin(nest), [](scf::ForOp inner) {
+            return !inner.getStaticTripCount().has_value();
+          }))
+        return;
+      (void)coalescePerfectlyNestedSCFForLoops(loop);
     });
   }
 };
@@ -126,8 +137,9 @@ void addOptimizeTritonSharedPasses(mlir::OpPassManager &pm,
     arm64VectorExtension vec_ext) {
   // triton-shared emits one linalg.generic per elementwise op. Fusing them
   // avoids temporaries and keeps long chains (e.g. GELU) within the greedy
-  // rewrite limit of bubble-up-extract-slice.
-  pm.addPass(createLinalgElementwiseOpFusionPass());
+  // rewrite limit of bubble-up-extract-slice. Ours does not fuse a producer
+  // where it would be recomputed.
+  pm.addPass(createTritonARM64ElementwiseFusionPass());
   pm.addPass(createCanonicalizerPass());
   pm.addNestedPass<func::FuncOp>(createTritonARM64PuntBufferPass());
   pm.addNestedPass<func::FuncOp>(createTritonARM64RVOPass());
