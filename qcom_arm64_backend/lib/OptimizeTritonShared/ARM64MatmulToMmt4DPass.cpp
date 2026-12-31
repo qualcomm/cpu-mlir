@@ -168,6 +168,24 @@ static void hoistPackedAccumulators(Operation *root) {
   }
 }
 
+// Upstream generic specialization, except for contractions with more than one
+// batch dim (e.g. a 4-D torch.matmul). Upstream turns them into
+// linalg.batch_matmul, which has a single batch dim, so the op fails to verify.
+// They stay generics.
+struct SpecializeGenericOpPattern : public LinalgSpecializationPattern {
+  using LinalgSpecializationPattern::LinalgSpecializationPattern;
+
+  LogicalResult matchAndRewrite(GenericOp op,
+                                PatternRewriter &rewriter) const override {
+    if (isaContractionOpInterface(op)) {
+      FailureOr<ContractionDimensions> dims = inferContractionDims(op);
+      if (succeeded(dims) && dims->batch.size() > 1)
+        return rewriter.notifyMatchFailure(op, "more than one batch dim");
+    }
+    return LinalgSpecializationPattern::matchAndRewrite(op, rewriter);
+  }
+};
+
 struct TritonARM64MatmulToMmt4DPass
     : public ::impl::TritonARM64MatmulToMmt4DBase<TritonARM64MatmulToMmt4DPass> {
 public:
@@ -190,7 +208,7 @@ public:
     };
 
     linalg::populateBlockPackMatmulPatterns(patterns, controlFn);
-    linalg::populateLinalgGenericOpsSpecializationPatterns(patterns);
+    patterns.add<SpecializeGenericOpPattern>(ctx);
     linalg::populateFoldAddIntoDestPatterns(patterns);
     if (failed(applyPatternsGreedily(getOperation(),
                                      std::move(patterns)))) {

@@ -52,6 +52,8 @@ std::unique_ptr<OperationPass<func::FuncOp>> createTritonARM64PuntBufferPass();
 
 std::unique_ptr<OperationPass<func::FuncOp>> createTritonARM64BubbleUpExtractSlicePass();
 
+std::unique_ptr<OperationPass<ModuleOp>> createTritonARM64ElementwiseFusionPass();
+
 // Transposes with fewer elements than this keep the regular SVE path: below
 // it the per-call cost of streaming mode outweighs the ZA tile transpose
 // (measured on device: about even at 262K elements, 1.6x faster at 786K).

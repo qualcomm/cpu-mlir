@@ -98,6 +98,7 @@ int main(int argc, char **argv) {
   triton::registerTritonARM64RVO();
   triton::registerTritonARM64PuntBuffer();
   triton::registerTritonARM64BubbleUpExtractSlice();
+  triton::registerTritonARM64ElementwiseFusion();
 
   // register our main pass pipelines directly into the outer PassManager,
   // avoiding nested PassManager creation inside runOnOperation()
