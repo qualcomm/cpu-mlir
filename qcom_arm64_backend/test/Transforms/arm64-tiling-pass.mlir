@@ -407,3 +407,45 @@ func.func @test_unit_innermost_a_pack(%arg0: tensor<1x32x16x1xf32>,
   %0 = linalg.transpose ins(%arg0 : tensor<1x32x16x1xf32>) outs(%arg1 : tensor<1x16x32x1xf32>) permutation = [0, 2, 1, 3]
   return %0 : tensor<1x16x32x1xf32>
 }
+
+// The same pack of A, marked by the mmt4d pass. SME drops the trailing unit
+// dimension, which leaves a swap of the two innermost dimensions, and tiles it
+// into [4]x[4] ZA tiles. SVE and NEON keep the scalar copy.
+// CHECK-SME-LABEL: func.func @test_marked_a_pack
+// CHECK-SME-SAME:  %[[A:.+]]: tensor<2x32x128x1xf32>, %[[INIT:.+]]: tensor<2x128x32x1xf32>
+// CHECK-SME:       tensor.extract_slice %[[A]][0, 0, 0, 0] [2, 32, 128, 1] [1, 1, 1, 1] : tensor<2x32x128x1xf32> to tensor<2x32x128xf32>
+// CHECK-SME:       tensor.extract_slice %[[INIT]][0, 0, 0, 0] [2, 128, 32, 1] [1, 1, 1, 1] : tensor<2x128x32x1xf32> to tensor<2x128x32xf32>
+// CHECK-SME:       linalg.transpose ins({{.+}} : tensor<1x?x?xf32>) outs({{.+}} : tensor<1x?x?xf32>) permutation = [0, 2, 1]
+// CHECK-SME-SAME:  arm64.sme_transpose_tile = 4
+// CHECK-SME:       tensor.insert_slice {{.+}} into %[[INIT]][0, 0, 0, 0] [2, 128, 32, 1] [1, 1, 1, 1] : tensor<2x128x32xf32> into tensor<2x128x32x1xf32>
+// CHECK-LABEL: func.func @test_marked_a_pack
+// CHECK-NOT:     arm64.sme_transpose_tile
+// CHECK:         linalg.transpose ins({{.+}} : tensor<1x1x1x1xf32>)
+// CHECK-NEON-LABEL: func.func @test_marked_a_pack
+// CHECK-NEON-NOT:   arm64.sme_transpose_tile
+func.func @test_marked_a_pack(%arg0: tensor<2x32x128x1xf32>,
+                              %arg1: tensor<2x128x32x1xf32>) -> tensor<2x128x32x1xf32> {
+  %0 = linalg.transpose ins(%arg0 : tensor<2x32x128x1xf32>) outs(%arg1 : tensor<2x128x32x1xf32>) permutation = [0, 2, 1, 3] {arm64.pack_transpose}
+  return %0 : tensor<2x128x32x1xf32>
+}
+
+// Too few elements (128) to pay for the ZA tile.
+// CHECK-SME-LABEL: func.func @test_marked_a_pack_small
+// CHECK-SME-NOT:   arm64.sme_transpose_tile
+// CHECK-SME:       linalg.transpose ins({{.+}} : tensor<1x1x1x1xf32>)
+func.func @test_marked_a_pack_small(%arg0: tensor<1x32x4x1xf32>,
+                                    %arg1: tensor<1x4x32x1xf32>) -> tensor<1x4x32x1xf32> {
+  %0 = linalg.transpose ins(%arg0 : tensor<1x32x4x1xf32>) outs(%arg1 : tensor<1x4x32x1xf32>) permutation = [0, 2, 1, 3] {arm64.pack_transpose}
+  return %0 : tensor<1x4x32x1xf32>
+}
+
+// The marked pack of B copies whole rows and keeps the vector copy.
+// CHECK-SME-LABEL: func.func @test_marked_b_pack
+// CHECK-SME-NOT:   arm64.sme_transpose_tile
+// CHECK-SME:       linalg.transpose ins({{.+}} : tensor<1x1x1x?xf32>)
+// CHECK-SME-SAME:  arm64.unit_innermost_vector_dim = 2 : index
+func.func @test_marked_b_pack(%arg0: tensor<16x1x2x32xf32>,
+                              %arg1: tensor<2x16x32x1xf32>) -> tensor<2x16x32x1xf32> {
+  %0 = linalg.transpose ins(%arg0 : tensor<16x1x2x32xf32>) outs(%arg1 : tensor<2x16x32x1xf32>) permutation = [2, 0, 3, 1] {arm64.pack_transpose}
+  return %0 : tensor<2x16x32x1xf32>
+}

@@ -57,6 +57,17 @@ std::unique_ptr<OperationPass<func::FuncOp>> createTritonARM64BubbleUpExtractSli
 // (measured on device: about even at 262K elements, 1.6x faster at 786K).
 constexpr int64_t kSMETransposeMinElements = 1 << 19;
 
+// Set by the mmt4d pass on the transpose of a lowered linalg.pack. The tiling
+// pass applies a lower size limit to it than to other transposes: in a Triton
+// kernel a pack is small and next to the matmul, which runs in streaming mode
+// anyway.
+constexpr llvm::StringLiteral kPackTransposeAttr = "arm64.pack_transpose";
+
+// Packs with fewer elements than this stay scalar. Packing one f32 costs about
+// 0.29 ns scalar and 0.04 ns through ZA (measured on device), so this covers a
+// 28 ns streaming mode switch about twice.
+constexpr int64_t kSMEPackTransposeMinElements = 256;
+
 // Set by the tiling pass on each tile of a transpose it tiled for SME, holding
 // the tile size per vscale. The vectorization pass, which only sees
 // dynamically shaped tiles, vectorizes a marked tile as one ZA tile.

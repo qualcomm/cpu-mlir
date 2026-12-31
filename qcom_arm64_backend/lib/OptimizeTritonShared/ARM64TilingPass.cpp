@@ -159,13 +159,72 @@ static LogicalResult tileTransposeForSME(linalg::TransposeOp op,
   return success();
 }
 
+// The lowered pack of A for mmt4d with K0 = 1 ends in a unit dimension that
+// stays in place and hides the swap from getSMETransposeTileSize:
+//
+//   transpose 2x32x128x1 -> 2x128x32x1, permutation [0, 2, 1, 3]
+//
+// Returns the same transpose without the trailing unit dimensions,
+//
+//   transpose 2x32x128 -> 2x128x32, permutation [0, 2, 1]
+//
+// with its result inserted back into the original init, if it then swaps the
+// two innermost dimensions and keeps the others. Returns null, with the IR
+// unchanged, for any other op, e.g. the pack of B (permutation [2, 0, 3, 1]),
+// which copies whole rows.
+static linalg::TransposeOp dropTrailingUnitDims(RewriterBase &rewriter,
+                                                linalg::TransposeOp op) {
+  auto inType = dyn_cast<RankedTensorType>(op.getInput().getType());
+  auto initType = dyn_cast<RankedTensorType>(op.getInit().getType());
+  if (!inType || !initType)
+    return nullptr;
+  ArrayRef<int64_t> perm = op.getPermutation();
+  int64_t rank = perm.size();
+  int64_t newRank = rank;
+  while (newRank > 0 && perm[newRank - 1] == newRank - 1 &&
+         initType.getDimSize(newRank - 1) == 1)
+    --newRank;
+  if (newRank == rank || newRank < 2 || perm[newRank - 1] != newRank - 2 ||
+      perm[newRank - 2] != newRank - 1)
+    return nullptr;
+  for (int64_t i = 0; i < newRank - 2; ++i)
+    if (perm[i] != i)
+      return nullptr;
+
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPoint(op);
+  Location loc = op.getLoc();
+  // Rank-reducing slices, not reshapes: a collapse_shape of a strided buffer
+  // loses the strides and is then read one element at a time.
+  auto dropDims = [&](Value value, RankedTensorType type) -> Value {
+    SmallVector<OpFoldResult> offsets(rank, rewriter.getIndexAttr(0));
+    SmallVector<OpFoldResult> strides(rank, rewriter.getIndexAttr(1));
+    auto reduced = RankedTensorType::get(type.getShape().take_front(newRank),
+                                         type.getElementType());
+    return tensor::ExtractSliceOp::create(
+        rewriter, loc, reduced, value, offsets,
+        tensor::getMixedSizes(rewriter, loc, value), strides);
+  };
+  Value input = dropDims(op.getInput(), inType);
+  Value init = dropDims(op.getInit(), initType);
+  auto reduced = linalg::TransposeOp::create(rewriter, loc, input, init,
+                                             perm.take_front(newRank));
+  SmallVector<OpFoldResult> offsets(rank, rewriter.getIndexAttr(0));
+  SmallVector<OpFoldResult> strides(rank, rewriter.getIndexAttr(1));
+  rewriter.replaceOpWithNewOp<tensor::InsertSliceOp>(
+      op, reduced->getResult(0), op.getInit(), offsets,
+      tensor::getMixedSizes(rewriter, loc, op.getInit()), strides);
+  return reduced;
+}
+
 // Whether a transpose is large enough for the ZA tile path to pay off. A
 // dynamic dimension counts with its constant upper bound, e.g. the masked block
 // of a Triton kernel: tl.trans of a 1024x512 block whose edge is masked becomes
 // a transpose of an extract_slice with sizes min(.., 1024) x min(.., 512).
 // Every program instance runs the same code, so the block size decides. A
 // dimension without a known bound keeps the regular path.
-static bool isLargeEnoughForSMETranspose(linalg::TransposeOp op) {
+static bool isLargeEnoughForSMETranspose(linalg::TransposeOp op,
+                                         int64_t minElements) {
   Value init = op.getInit();
   auto type = cast<ShapedType>(init.getType());
   int64_t numElements = 1;
@@ -183,7 +242,7 @@ static bool isLargeEnoughForSMETranspose(linalg::TransposeOp op) {
     }
     numElements *= size;
   }
-  return numElements >= kSMETransposeMinElements;
+  return numElements >= minElements;
 }
 
 // Tile height dimensions, OH and KH, then decompose NCHW/FCHW convolution to
@@ -312,9 +371,18 @@ static LogicalResult tileLinalgOp(linalg::LinalgOp op, arm64VectorExtension vect
     return tileMmt4DOp(cast<linalg::Mmt4DOp>(op), vectorExt, numLoops);
   if (vectorExt == SME && isa<linalg::TransposeOp>(op)) {
     auto transposeOp = cast<linalg::TransposeOp>(op);
-    if (isLargeEnoughForSMETranspose(transposeOp))
+    bool isPack = transposeOp->hasAttr(kPackTransposeAttr);
+    int64_t minElements =
+        isPack ? kSMEPackTransposeMinElements : kSMETransposeMinElements;
+    if (isLargeEnoughForSMETranspose(transposeOp, minElements)) {
+      if (isPack) {
+        IRRewriter rewriter(op.getContext());
+        if (auto reduced = dropTrailingUnitDims(rewriter, transposeOp))
+          op = transposeOp = reduced;
+      }
       if (int64_t tileSize = getSMETransposeTileSize(transposeOp))
         return tileTransposeForSME(transposeOp, tileSize);
+    }
   }
 
   linalg::LinalgOp tilingTarget = op;

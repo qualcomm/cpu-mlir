@@ -37,8 +37,14 @@ struct LowerPackPattern : public OpRewritePattern<PackOp> {
 
   LogicalResult matchAndRewrite(PackOp packOp,
                                 PatternRewriter &rewriter) const override {
-    return linalg::lowerPack(rewriter, packOp,
-                             /*lowerPadLikeWithInsertSlice*/false);
+    FailureOr<LowerPackResult> lowered =
+        linalg::lowerPack(rewriter, packOp,
+                          /*lowerPadLikeWithInsertSlice*/false);
+    if (failed(lowered))
+      return failure();
+    if (lowered->transposeOp)
+      lowered->transposeOp->setAttr(kPackTransposeAttr, rewriter.getUnitAttr());
+    return success();
   }
 };
 
